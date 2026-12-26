@@ -46,6 +46,7 @@ from app.schemas.asset import (
     AssetValueRead,
     MarketSymbolMatch,
 )
+from app.services.loan_schedule import add_months
 from app.services.ordering import place_in_order
 from app.services.asset_group_service import ensure_group_in_workspace
 from app.services.fx_rate_service import (
@@ -1037,6 +1038,7 @@ async def get_assets(
             has_provider_trades=asset.id in with_provider_trades,
         ))
     await _fill_sale_results(session, workspace_id, assets, reads)
+    await _fill_payouts(session, workspace_id, assets, reads)
     return reads
 
 
@@ -1137,6 +1139,44 @@ async def _fill_sale_results(
                 )
 
 
+async def _fill_payouts(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    assets: list[Asset],
+    reads: list[AssetRead],
+) -> None:
+    """Fill what the holdings paid out and their yield on cost in place."""
+    # Local import: asset_income_service reaches back to this module.
+    from app.services import asset_income_service
+
+    figures = await asset_income_service.payout_figures(session, workspace_id, assets)
+    if not figures:
+        return
+    # A year's income came from units sold since too, so it has no fair
+    # comparison with the cost of the ones left.
+    sold_some = set(
+        await session.scalars(
+            select(AssetTransaction.asset_id).where(
+                AssetTransaction.asset_id.in_(figures),
+                AssetTransaction.kind == "sell",
+                AssetTransaction.date > add_months(app_today(), -12),
+            )
+        )
+    )
+    for asset, read in zip(assets, reads):
+        if asset.id not in figures:
+            continue
+        total, last_year = figures[asset.id]
+        read.payout_total = float(total) if total else None
+        if (
+            last_year
+            and not read.is_sold
+            and asset.id not in sold_some
+            and asset.purchase_price
+        ):
+            read.yield_on_cost = float(last_year / asset.purchase_price * 100)
+
+
 async def stamp_primary_values(
     session: AsyncSession,
     asset: AssetRead,
@@ -1206,6 +1246,7 @@ async def get_asset(
         has_provider_trades=bool(await _assets_with_provider_trades(session, [asset.id])),
     )
     await _fill_sale_results(session, workspace_id, [asset], [read])
+    await _fill_payouts(session, workspace_id, [asset], [read])
     return read
 
 
